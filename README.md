@@ -12,7 +12,7 @@
   - Clash / Mihomo / FlClash / Stash → 完整 YAML（含测速组与国内直连分流）
   - sing-box（SFI / SFA / SFM / 桌面端） → 完整 JSON 配置（含 TUN 与国内直连规则集）
   - Shadowrocket / v2rayNG / v2rayN / V2Box / Hiddify / Karing → 通用 Base64 节点列表
-  - 也支持在订阅链接后手动拼接 `?target=clash` / `?target=singbox` / `?target=base64` / `?target=links`
+  - 也支持在订阅链接后手动拼接 `?target=clash` / `?target=singbox` / `?target=sr-conf` / `?target=base64` / `?target=links`
 - **双协议冗余**：同时提供 **VLESS-Reality**（TCP 稳，适合全场景）与 **Hysteria2**（UDP 抗丢包，晚高峰/弱网更快），单核运行占用极低。
 - **多用户隔离**：支持 `vps-proxy add <用户名>` / `del <用户名>` / `reset-sub [用户名]`，每人独立 UUID、Hysteria2 密码与独立订阅 Token，互不影响。
 - **完整防火墙与网络优化**：自动开启 TCP BBR（`/etc/sysctl.d/99-vps-proxy.conf`），自动配置 UFW / firewalld 以及 Oracle Cloud 等系统的 `iptables`/`ip6tables` 放行规则，屏蔽内网 IP 与 BT/P2P 流量；支持 `vps-proxy port` 热切换端口与 `vps-proxy check` 一键连通性自检。
@@ -124,8 +124,25 @@ vps-proxy uninstall                      # 彻底卸载并清理所有文件与�
 - `<用户名>-sub.txt`：纯 Base64 订阅内容
 - `<用户名>-links.raw`：纯文本单行节点链接
 - `<用户名>-links.txt`：订阅链接与单节点汇总
-- `<用户名>-clash.yaml`：完整 Clash Verge / Mihomo 配置
-- `<用户名>-singbox.json`：完整 sing-box 客户端配置
+- `<用户名>-clash.yaml`：完整 Clash Verge / Mihomo / FlClash / Stash 配置（含完整离线绕过大陆规则）
+- `<用户名>-singbox.json`：完整 sing-box 客户端配置（含官方 `.srs` 绕过大陆与 AI 规则集）
+- `<用户名>-shadowrocket.conf`：Shadowrocket 配套绕过大陆规则配置
+
+---
+
+## 绕过大陆分流规则说明
+
+除 v2ray 系纯节点订阅外，其他客户端配置均已开箱内置「**绕过局域网与大陆**」分流及防 DNS 污染策略：
+
+- **Clash / Mihomo / FlClash / Stash（自动识别或 `?target=clash`）**：
+  - 内置国内 DoH + 海外 DoH 与 `fallback-filter` 防 DNS 污染配置，提供 `节点选择`、`自动测速`、`AI 服务`、`全球直连`、`兜底分流` 五个策略组。
+  - **完全离线内置规则**：覆盖局域网与私有 IP 段、AI 服务、Google/GitHub/Telegram 等常见海外服务与 Telegram IP 段（优先于 `GEOIP,CN` 匹配以防 DNS 污染）、`.cn` 与国内常见应用及 Apple/Windows/Steam 国内 CDN 直连、以及 `GEOIP,CN` 兜底直连；不依赖外部 `GEOSITE` 文件或远程规则下载，Stash 与各类 Mihomo 内核首次导入即可直接启用。
+- **sing-box（SFI / SFA / SFM / 桌面端，自动识别或 `?target=singbox`）**：
+  - 内置官方 SagerNet 二进制规则集 `geosite-private`、`geosite-cn`、`geosite-apple@cn`、`geosite-microsoft@cn`、`geosite-steam@cn`、`geoip-cn`（国内/局域网直连）以及 `geosite-openai`、`geosite-anthropic`（独立 `ai` 分组）、`geosite-geolocation-!cn`、Telegram IP 段（代理），支持 `clash_mode` 直连/全局模式切换，远程 `.srs` 文件全部通过代理下载并本地缓存。
+- **Shadowrocket（iOS）**：
+  - 在小火箭「首页」粘贴订阅链接导入双节点后，可在小火箭「配置」页面添加 `<你的订阅链接>?target=sr-conf`，一键导入配套的 `[General]` + `[Rule]` 绕过大陆分流配置。
+- **v2ray 系客户端（v2rayN / v2rayNG / V2Box / Hiddify / Karing）**：
+  - 导入订阅链接后，直接在客户端设置内开启自带的「绕过局域网和大陆」路由模式即可。
 
 ## 安全性说明
 

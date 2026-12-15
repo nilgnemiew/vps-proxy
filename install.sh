@@ -467,6 +467,8 @@ def detect_target(query_params, user_agent):
             return "clash"
         if explicit in ("singbox", "sing-box", "sfi", "sfa", "sfm", "json"):
             return "singbox"
+        if explicit in ("sr-conf", "sr", "shadowrocket-conf", "conf"):
+            return "sr-conf"
         if explicit in ("links", "plain", "uri", "txt"):
             return "links"
         if explicit in ("base64", "v2ray", "v2rayn", "shadowrocket", "sub", "raw"):
@@ -557,6 +559,10 @@ class SubHandler(http.server.BaseHTTPRequestHandler):
             file_path = os.path.join(EXPORT_DIR, f"{matched_user}-singbox.json")
             content_type = "application/json; charset=utf-8"
             filename = f"{safe_base}.json"
+        elif target == "sr-conf":
+            file_path = os.path.join(EXPORT_DIR, f"{matched_user}-shadowrocket.conf")
+            content_type = "text/plain; charset=utf-8"
+            filename = f"{safe_base}.conf"
         elif target == "links":
             file_path = os.path.join(EXPORT_DIR, f"{matched_user}-links.raw")
             content_type = "text/plain; charset=utf-8"
@@ -1006,6 +1012,84 @@ print_qr() {
   fi
 }
 
+emit_bypass_cn_rules() {
+  local style="$1" proxy_target="$2" ai_target="$3" direct_target="$4" fallback_target="$5"
+  local prefix=""
+  if [[ "$style" == "clash" ]]; then
+    prefix="  - "
+  fi
+
+  local d cidr
+  # 1. LAN / Private domains & CIDRs
+  for d in local lan localhost home.arpa localdomain; do
+    echo "${prefix}DOMAIN-SUFFIX,${d},${direct_target}"
+  done
+  for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8 100.64.0.0/10 169.254.0.0/16 224.0.0.0/4; do
+    echo "${prefix}IP-CIDR,${cidr},${direct_target},no-resolve"
+  done
+  for cidr in "::1/128" "fc00::/7" "fe80::/10"; do
+    echo "${prefix}IP-CIDR6,${cidr},${direct_target},no-resolve"
+  done
+  if [[ "$style" == "clash" ]]; then
+    echo "${prefix}GEOIP,PRIVATE,${direct_target},no-resolve"
+  fi
+
+  # 2. AI services
+  for d in \
+    openai.com chatgpt.com oaistatic.com oaiusercontent.com \
+    anthropic.com claude.ai \
+    gemini.google.com aistudio.google.com generativelanguage.googleapis.com \
+    perplexity.ai grok.com x.ai copilot.microsoft.com poe.com huggingface.co \
+    cursor.sh cursor.com; do
+    echo "${prefix}DOMAIN-SUFFIX,${d},${ai_target}"
+  done
+
+  # 3. Major overseas / dev / social / Telegram (before GEOIP,CN to resist DNS poisoning)
+  for d in \
+    google.com googleapis.com gstatic.com googleusercontent.com ggpht.com googlevideo.com \
+    youtube.com youtu.be ytimg.com gmail.com g.co google.co.jp google.com.hk \
+    github.com githubusercontent.com githubassets.com github.io \
+    docker.com docker.io npmjs.org pypi.org stackoverflow.com vercel.com cloudflare.com \
+    telegram.org t.me telegra.ph tdesktop.com \
+    x.com twitter.com twimg.com t.co instagram.com facebook.com fbcdn.net \
+    whatsapp.com whatsapp.net discord.com discord.gg discordapp.com reddit.com redd.it \
+    wikipedia.org wikimedia.org netflix.com nflxvideo.net spotify.com twitch.tv \
+    tiktok.com line.me medium.com quora.com pixiv.net \
+    bbc.com nytimes.com bloomberg.com wsj.com reuters.com; do
+    echo "${prefix}DOMAIN-SUFFIX,${d},${proxy_target}"
+  done
+  for cidr in 91.108.4.0/22 91.108.8.0/22 91.108.12.0/22 91.108.16.0/22 91.108.56.0/22 149.154.160.0/20; do
+    echo "${prefix}IP-CIDR,${cidr},${proxy_target},no-resolve"
+  done
+
+  # 4. Mainland China domains & domestic CDNs / OS updates
+  echo "${prefix}DOMAIN-SUFFIX,cn,${direct_target}"
+  for d in \
+    qq.com weixin.com wechat.com gtimg.com myqcloud.com tencent.com tencent-cloud.net wegame.com \
+    alibaba.com alicdn.com alikunlun.com alipay.com alipayobjects.com aliyun.com aliyuncs.com \
+    taobao.com tmall.com amap.com dingtalk.com ele.me youku.com 1688.com cainiao.com alipan.com aliyundrive.com \
+    bytedance.com byteimg.com bytescm.com douyin.com douyincdn.com douyinpic.com toutiao.com ixigua.com larkoffice.com volcengine.com \
+    baidu.com bdstatic.com bdimg.com bcebos.com jd.com 360buyimg.com meituan.com meituan.net dianping.com \
+    pinduoduo.com yangkeduo.com 163.com 126.com 126.net netease.com sina.com weibo.com weibocdn.com \
+    bilibili.com bilivideo.com hdslb.com biliapi.net xiaohongshu.com xhscdn.com zhihu.com zhimg.com douban.com doubanio.com \
+    ctrip.com qunar.com mi.com xiaomi.com miui.com huawei.com hicloud.com wps.com kingsoft.com \
+    iqiyi.com mgtv.com sohu.com ifeng.com csdn.net jianshu.com cnblogs.com gitee.com oschina.net \
+    cmbchina.com pingan.com sf-express.com didiglobal.com huya.com douyu.com kuaishou.com kwimgs.com lanzou.com \
+    icloud-content.com cdn-apple.com mzstatic.com aaplimg.com itunes.apple.com updates-http.cdn-apple.com swcdn.apple.com \
+    steamcontent.com steamserver.net dl.steam.clngaa.com cm.steampowered.com \
+    msftconnecttest.com msftncsi.com windowsupdate.com update.microsoft.com download.microsoft.com officecdn.microsoft.com; do
+    echo "${prefix}DOMAIN-SUFFIX,${d},${direct_target}"
+  done
+
+  # 5. Mainland China GeoIP & final fallback
+  echo "${prefix}GEOIP,CN,${direct_target}"
+  if [[ "$style" == "clash" ]]; then
+    echo "${prefix}MATCH,${fallback_target}"
+  else
+    echo "${prefix}FINAL,${fallback_target}"
+  fi
+}
+
 export_user_files() {
   local name="$1"
   load_meta
@@ -1050,10 +1134,11 @@ export_user_files() {
       echo "[0] 多客户端自适应订阅链接（所有平台通用，推荐直接导入）"
       echo "${sub_url}"
       echo "    手动指定格式（可选）:"
-      echo "      • Clash / Mihomo: ${sub_url}?target=clash"
-      echo "      • sing-box JSON:  ${sub_url}?target=singbox"
-      echo "      • Base64 通用:    ${sub_url}?target=base64"
-      echo "      • 原始节点链接:   ${sub_url}?target=links"
+      echo "      • Clash / Mihomo:     ${sub_url}?target=clash"
+      echo "      • sing-box JSON:      ${sub_url}?target=singbox"
+      echo "      • Shadowrocket 规则:  ${sub_url}?target=sr-conf"
+      echo "      • Base64 通用:        ${sub_url}?target=base64"
+      echo "      • 原始节点链接:       ${sub_url}?target=links"
       echo ""
     fi
     echo "[1] VLESS-Reality（TCP 稳，适合全场景）"
@@ -1068,8 +1153,9 @@ export_user_files() {
   } > "${EXPORT_DIR}/${name}-links.txt"
   chmod 600 "${EXPORT_DIR}/${name}-links.txt"
 
-  # 3. Full Clash Verge / Mihomo YAML profile (quoted scalars prevent numeric coercion)
-  cat > "${EXPORT_DIR}/${name}-clash.yaml" <<EOF
+  # 3. Full Clash Verge / Mihomo / FlClash / Stash YAML profile (offline bypass-CN)
+  {
+    cat <<EOF
 mixed-port: 7890
 allow-lan: false
 mode: rule
@@ -1078,20 +1164,43 @@ ipv6: true
 
 dns:
   enable: true
+  ipv6: true
   enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
   default-nameserver:
+    - 223.5.5.5
+    - 119.29.29.29
+  proxy-server-nameserver:
     - 223.5.5.5
     - 119.29.29.29
   fake-ip-filter:
     - "*.lan"
     - "*.local"
+    - "*.localhost"
     - "localhost.ptlogin2.qq.com"
+    - "+.msftconnecttest.com"
+    - "+.msftncsi.com"
+    - "+.srv.nintendo.net"
+    - "+.stun.playstation.net"
+    - "xbox.*.microsoft.com"
+    - "+.xboxlive.com"
+    - "+.battlenet.com.cn"
+    - "+.wotgame.cn"
+    - "+.wggames.cn"
+    - "+.wowsgame.cn"
+    - "+.wscdns.com"
   nameserver:
-    - 223.5.5.5
-    - 119.29.29.29
+    - https://doh.pub/dns-query
+    - https://dns.alidns.com/dns-query
   fallback:
     - https://1.1.1.1/dns-query
     - https://8.8.8.8/dns-query
+  fallback-filter:
+    geoip: true
+    geoip-code: CN
+    ipcidr:
+      - 240.0.0.0/4
+      - 0.0.0.0/32
 
 proxies:
   - name: "${vless_name}"
@@ -1135,12 +1244,28 @@ proxy-groups:
     url: https://www.gstatic.com/generate_204
     interval: 300
     tolerance: 50
+  - name: AI 服务
+    type: select
+    proxies:
+      - 节点选择
+      - "${vless_name}"
+      - "${hy2_name}"
+      - DIRECT
+  - name: 全球直连
+    type: select
+    proxies:
+      - DIRECT
+      - 节点选择
+  - name: 兜底分流
+    type: select
+    proxies:
+      - 节点选择
+      - 全球直连
 
 rules:
-  - GEOIP,PRIVATE,DIRECT,no-resolve
-  - GEOIP,CN,DIRECT
-  - MATCH,节点选择
 EOF
+    emit_bypass_cn_rules "clash" "节点选择" "AI 服务" "全球直连" "兜底分流"
+  } > "${EXPORT_DIR}/${name}-clash.yaml"
   chmod 600 "${EXPORT_DIR}/${name}-clash.yaml"
 
   # 4. sing-box client JSON (SFI / SFA / SFM / desktop sing-box, v1.12+)
@@ -1173,8 +1298,17 @@ EOF
           }
         ],
         rules: [
+          { clash_mode: "direct", server: "dns-direct" },
+          { clash_mode: "global", server: "dns-remote" },
+          { domain_suffix: [".cn", ".lan", ".local"], server: "dns-direct" },
           {
-            rule_set: "geosite-cn",
+            rule_set: [
+              "geosite-private",
+              "geosite-cn",
+              "geosite-apple@cn",
+              "geosite-microsoft@cn",
+              "geosite-steam@cn"
+            ],
             server: "dns-direct"
           }
         ],
@@ -1203,6 +1337,12 @@ EOF
           tag: "proxy",
           outbounds: ["auto", $vless_tag, $hy2_tag, "direct"],
           default: "auto"
+        },
+        {
+          type: "selector",
+          tag: "ai",
+          outbounds: ["proxy", $vless_tag, $hy2_tag, "direct"],
+          default: "proxy"
         },
         {
           type: "urltest",
@@ -1253,9 +1393,58 @@ EOF
         rule_set: [
           {
             type: "remote",
+            tag: "geosite-private",
+            format: "binary",
+            url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-private.srs",
+            download_detour: "proxy"
+          },
+          {
+            type: "remote",
             tag: "geosite-cn",
             format: "binary",
             url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+            download_detour: "proxy"
+          },
+          {
+            type: "remote",
+            tag: "geosite-apple@cn",
+            format: "binary",
+            url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-apple@cn.srs",
+            download_detour: "proxy"
+          },
+          {
+            type: "remote",
+            tag: "geosite-microsoft@cn",
+            format: "binary",
+            url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-microsoft@cn.srs",
+            download_detour: "proxy"
+          },
+          {
+            type: "remote",
+            tag: "geosite-steam@cn",
+            format: "binary",
+            url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-steam@cn.srs",
+            download_detour: "proxy"
+          },
+          {
+            type: "remote",
+            tag: "geosite-openai",
+            format: "binary",
+            url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs",
+            download_detour: "proxy"
+          },
+          {
+            type: "remote",
+            tag: "geosite-anthropic",
+            format: "binary",
+            url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-anthropic.srs",
+            download_detour: "proxy"
+          },
+          {
+            type: "remote",
+            tag: "geosite-geolocation-!cn",
+            format: "binary",
+            url: "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs",
             download_detour: "proxy"
           },
           {
@@ -1269,8 +1458,35 @@ EOF
         rules: [
           { action: "sniff" },
           { protocol: "dns", action: "hijack-dns" },
+          { clash_mode: "direct", outbound: "direct" },
+          { clash_mode: "global", outbound: "proxy" },
           { ip_is_private: true, outbound: "direct" },
-          { rule_set: ["geosite-cn", "geoip-cn"], outbound: "direct" }
+          { domain_suffix: [".lan", ".local", ".localhost"], outbound: "direct" },
+          { rule_set: ["geosite-private"], outbound: "direct" },
+          { rule_set: ["geosite-openai", "geosite-anthropic"], outbound: "ai" },
+          {
+            ip_cidr: [
+              "91.108.4.0/22",
+              "91.108.8.0/22",
+              "91.108.12.0/22",
+              "91.108.16.0/22",
+              "91.108.56.0/22",
+              "149.154.160.0/20"
+            ],
+            outbound: "proxy"
+          },
+          { rule_set: ["geosite-geolocation-!cn"], outbound: "proxy" },
+          { domain_suffix: [".cn"], outbound: "direct" },
+          {
+            rule_set: [
+              "geosite-cn",
+              "geosite-apple@cn",
+              "geosite-microsoft@cn",
+              "geosite-steam@cn",
+              "geoip-cn"
+            ],
+            outbound: "direct"
+          }
         ],
         final: "proxy"
       },
@@ -1281,6 +1497,23 @@ EOF
       }
     }' > "${EXPORT_DIR}/${name}-singbox.json"
   chmod 600 "${EXPORT_DIR}/${name}-singbox.json"
+
+  # 5. Shadowrocket bypass-CN .conf profile
+  {
+    cat <<EOF
+[General]
+bypass-system = true
+skip-proxy = 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 100.64.0.0/10, localhost, *.local, *.lan
+tun-excluded-routes = 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4
+dns-server = 223.5.5.5, 119.29.29.29
+fallback-dns-server = system
+ipv6 = true
+
+[Rule]
+EOF
+    emit_bypass_cn_rules "shadowrocket" "PROXY" "PROXY" "DIRECT" "PROXY"
+  } > "${EXPORT_DIR}/${name}-shadowrocket.conf"
+  chmod 600 "${EXPORT_DIR}/${name}-shadowrocket.conf"
 }
 
 export_all_users() {
@@ -1311,7 +1544,8 @@ print_user_info() {
     echo "  • 支持自动识别：iOS (Shadowrocket / Stash / SFI / V2Box / Karing)"
     echo "                  Android (v2rayNG / Clash Meta / FlClash / SFA / Hiddify)"
     echo "                  Windows / macOS / Linux (Clash Verge / Mihomo / v2rayN / Hiddify / sing-box)"
-    echo "  • 手动指定格式：?target=clash | ?target=singbox | ?target=base64 | ?target=links"
+    echo "  • 手动指定格式：?target=clash | ?target=singbox | ?target=sr-conf | ?target=base64 | ?target=links"
+    echo "  • 绕过大陆规则：Clash / sing-box 默认已内置；Shadowrocket 可在「配置」页添加 ?target=sr-conf"
     echo ""
     echo -e "${GREEN}【扫码导入订阅链接】${NC}"
     print_qr "$sub_url"
@@ -1331,6 +1565,7 @@ print_user_info() {
   echo "  • Base64 订阅:    ${EXPORT_DIR}/${name}-sub.txt"
   echo "  • Clash Verge:    ${EXPORT_DIR}/${name}-clash.yaml"
   echo "  • sing-box JSON:  ${EXPORT_DIR}/${name}-singbox.json"
+  echo "  • Shadowrocket:   ${EXPORT_DIR}/${name}-shadowrocket.conf"
   echo ""
   echo -e "${YELLOW}提示：${NC}如果使用云厂商 VPS（AWS / GCP / Oracle / 阿里云等），请在云控制台安全组放行："
   if [[ "$VLESS_PORT" == "$HY2_PORT" ]]; then
@@ -1550,7 +1785,8 @@ cmd_del() {
     "${EXPORT_DIR}/${name}-links.raw" \
     "${EXPORT_DIR}/${name}-links.txt" \
     "${EXPORT_DIR}/${name}-clash.yaml" \
-    "${EXPORT_DIR}/${name}-singbox.json"
+    "${EXPORT_DIR}/${name}-singbox.json" \
+    "${EXPORT_DIR}/${name}-shadowrocket.conf"
 
   render_server_config
   service_restart sing-box
