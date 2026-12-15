@@ -25,8 +25,12 @@ SINGBOX_OPENRC_FILE="/etc/init.d/sing-box"
 SUB_OPENRC_FILE="/etc/init.d/vps-proxy-sub"
 
 # Defaults (can be overridden via environment variables during install)
+USER_SET_VLESS_PORT="${VLESS_PORT:+1}"
+USER_SET_HY2_PORT="${HY2_PORT:+1}"
+USER_SET_SUB_PORT="${SUB_PORT:+1}"
+
 DEFAULT_VLESS_PORT="${VLESS_PORT:-443}"
-DEFAULT_HY2_PORT="${HY2_PORT:-8443}"
+DEFAULT_HY2_PORT="${HY2_PORT:-}"
 DEFAULT_SUB_PORT="${SUB_PORT:-2096}"
 DEFAULT_ENABLE_SUB="${ENABLE_SUB:-1}"
 DEFAULT_SNI="${SNI:-www.microsoft.com}"
@@ -191,15 +195,122 @@ detect_public_ip() {
   echo "$ip"
 }
 
-check_port_available() {
+is_port_in_use() {
   local proto="$1" port="$2"
   if command -v ss >/dev/null 2>&1; then
     local flag="-tln"
     [[ "$proto" == "udp" ]] && flag="-uln"
-    if ss "$flag" | awk '{print $4}' | grep -Eq "(:|\])${port}$"; then
-      log_warn "检测到 ${proto^^} 端口 ${port} 已被占用，如果启动失败请更换端口（如 VLESS_PORT=8443 HY2_PORT=9443 SUB_PORT=2096）"
-    fi
+    ss "$flag" 2>/dev/null | awk 'NR>1 {print $4}' | grep -Eq ":${port}$"
+    return $?
   fi
+
+  local py_bin
+  py_bin="$(command -v python3 || command -v python || true)"
+  if [[ -n "$py_bin" ]]; then
+    "$py_bin" - "$proto" "$port" <<'PYEOF'
+import errno, socket, sys
+
+proto = sys.argv[1]
+port = int(sys.argv[2])
+stype = socket.SOCK_DGRAM if proto == "udp" else socket.SOCK_STREAM
+
+try:
+    s6 = socket.socket(socket.AF_INET6, stype)
+    try:
+        s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        s6.bind(("::", port))
+        sys.exit(1)
+    finally:
+        s6.close()
+except OSError as exc:
+    if exc.errno in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.EADDRNOTAVAIL):
+        try:
+            s4 = socket.socket(socket.AF_INET, stype)
+            try:
+                s4.bind(("0.0.0.0", port))
+                sys.exit(1)
+            finally:
+                s4.close()
+        except OSError:
+            sys.exit(0)
+    sys.exit(0)
+PYEOF
+    return $?
+  fi
+
+  return 1
+}
+
+describe_port_owner() {
+  local proto="$1" port="$2" flag="-tlnp"
+  [[ "$proto" == "udp" ]] && flag="-ulnp"
+  if command -v ss >/dev/null 2>&1; then
+    ss "$flag" 2>/dev/null | awk -v p=":${port}$" '
+      NR>1 && $4 ~ p {
+        if (match($0, /users:\(\("[^"]+"/)) {
+          print substr($0, RSTART + 9, RLENGTH - 10)
+          exit
+        }
+      }
+    '
+  fi
+}
+
+port_in_csv() {
+  local port="$1" csv="${2:-}"
+  [[ -n "$csv" && ",${csv}," == *",${port},"* ]]
+}
+
+pick_free_port() {
+  local proto="$1"
+  local preferred="$2"
+  local is_explicit="${3:-}"
+  local exclude_csv="${4:-}"
+  shift 4 || true
+
+  local reason="" owner=""
+  if port_in_csv "$preferred" "$exclude_csv"; then
+    reason="与其他服务端口冲突"
+  elif is_port_in_use "$proto" "$preferred"; then
+    owner="$(describe_port_owner "$proto" "$preferred")"
+    if [[ -n "$owner" ]]; then
+      reason="已被进程 (${owner}) 占用"
+    else
+      reason="已被占用"
+    fi
+  else
+    echo "$preferred"
+    return 0
+  fi
+
+  if [[ "$is_explicit" == "1" ]]; then
+    log_error "${proto^^} 端口 ${preferred} ${reason}，请更换端口或停止占用进程后重试" >&2
+    return 1
+  fi
+
+  local cand
+  for cand in "$@"; do
+    [[ -z "$cand" ]] && continue
+    if ! port_in_csv "$cand" "$exclude_csv" && ! is_port_in_use "$proto" "$cand"; then
+      log_warn "${proto^^} 默认端口 ${preferred} ${reason}，已自动切换为可用端口 ${cand}" >&2
+      echo "$cand"
+      return 0
+    fi
+  done
+
+  local tries=0 rand_port
+  while (( tries < 50 )); do
+    rand_port="$(( 20000 + RANDOM % 40000 ))"
+    if ! port_in_csv "$rand_port" "$exclude_csv" && ! is_port_in_use "$proto" "$rand_port"; then
+      log_warn "${proto^^} 默认端口 ${preferred} ${reason}，已自动切换为随机可用端口 ${rand_port}" >&2
+      echo "$rand_port"
+      return 0
+    fi
+    tries=$((tries + 1))
+  done
+
+  log_error "无法找到可用的 ${proto^^} 端口" >&2
+  return 1
 }
 
 enable_bbr() {
@@ -217,21 +328,60 @@ EOF
 
 open_firewall_ports() {
   local vless_port="$1" hy2_port="$2" sub_port="${3:-}"
+  local -a ports_spec=("${vless_port}/tcp" "${hy2_port}/udp")
+  if [[ -n "$sub_port" && "$sub_port" != "0" ]]; then
+    ports_spec+=("${sub_port}/tcp")
+  fi
+
+  local spec port proto
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    log_info "配置 UFW 放行端口..."
-    ufw allow "${vless_port}/tcp" >/dev/null 2>&1 || true
-    ufw allow "${hy2_port}/udp" >/dev/null 2>&1 || true
-    if [[ -n "$sub_port" && "$sub_port" != "0" ]]; then
-      ufw allow "${sub_port}/tcp" >/dev/null 2>&1 || true
-    fi
+    log_info "配置 UFW 放行端口 (${ports_spec[*]})..."
+    for spec in "${ports_spec[@]}"; do
+      ufw allow "$spec" >/dev/null 2>&1 || true
+    done
   elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    log_info "配置 firewalld 放行端口..."
-    firewall-cmd --permanent --add-port="${vless_port}/tcp" >/dev/null 2>&1 || true
-    firewall-cmd --permanent --add-port="${hy2_port}/udp" >/dev/null 2>&1 || true
-    if [[ -n "$sub_port" && "$sub_port" != "0" ]]; then
-      firewall-cmd --permanent --add-port="${sub_port}/tcp" >/dev/null 2>&1 || true
-    fi
+    log_info "配置 firewalld 放行端口 (${ports_spec[*]})..."
+    for spec in "${ports_spec[@]}"; do
+      firewall-cmd --permanent --add-port="$spec" >/dev/null 2>&1 || true
+    done
     firewall-cmd --reload >/dev/null 2>&1 || true
+  else
+    local modified_ipt=0 modified_ip6t=0
+    if command -v iptables >/dev/null 2>&1 && iptables -S INPUT 2>/dev/null | grep -Eq '^-P INPUT (DROP|REJECT)|-j (DROP|REJECT)'; then
+      log_info "检测到 iptables 拦截规则（如 Oracle Cloud 默认策略），自动插入放行规则 (${ports_spec[*]})..."
+      for spec in "${ports_spec[@]}"; do
+        port="${spec%/*}"
+        proto="${spec#*/}"
+        iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || \
+          iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+      done
+      modified_ipt=1
+    fi
+
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -S INPUT 2>/dev/null | grep -Eq '^-P INPUT (DROP|REJECT)|-j (DROP|REJECT)'; then
+      for spec in "${ports_spec[@]}"; do
+        port="${spec%/*}"
+        proto="${spec#*/}"
+        ip6tables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || \
+          ip6tables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null || true
+      done
+      modified_ip6t=1
+    fi
+
+    if (( modified_ipt == 1 || modified_ip6t == 1 )); then
+      if command -v netfilter-persistent >/dev/null 2>&1; then
+        netfilter-persistent save >/dev/null 2>&1 || true
+      elif [[ -d /etc/iptables ]]; then
+        (( modified_ipt == 1 )) && command -v iptables-save >/dev/null 2>&1 && iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+        (( modified_ip6t == 1 )) && command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
+      fi
+    fi
+
+    if command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null | grep -Eq '\b(drop|reject)\b'; then
+      if (( modified_ipt == 0 && modified_ip6t == 0 )); then
+        log_warn "检测到 nftables 存在拦截规则，如外网无法连通请确认已放行端口：${ports_spec[*]}"
+      fi
+    fi
   fi
 }
 
@@ -578,6 +728,8 @@ After=network.target
 
 [Service]
 Type=simple
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 ExecStart=${python_bin} ${SUB_SERVER_SCRIPT}
 Restart=on-failure
 RestartSec=3s
@@ -832,6 +984,15 @@ format_link_host() {
   fi
 }
 
+format_sub_url() {
+  local host="$1" port="$2" token="$3"
+  if [[ "$port" == "80" ]]; then
+    echo "http://${host}/sub/${token}"
+  else
+    echo "http://${host}:${port}/sub/${token}"
+  fi
+}
+
 url_encode() {
   jq -rn --arg s "$1" '$s | @uri'
 }
@@ -870,7 +1031,7 @@ export_user_files() {
   vless_link="vless://${uuid}@${link_host}:${VLESS_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp#${vless_frag}"
   hy2_link="hysteria2://${hy2_password}@${link_host}:${HY2_PORT}/?sni=${HY2_SNI}&insecure=1&alpn=h3#${hy2_frag}"
   sub_b64="$(printf '%s\n%s\n' "$vless_link" "$hy2_link" | base64 | tr -d '\r\n')"
-  sub_url="http://${link_host}:${SUB_PORT}/sub/${sub_token}"
+  sub_url="$(format_sub_url "$link_host" "$SUB_PORT" "$sub_token")"
 
   mkdir -p "$EXPORT_DIR"
   chmod 700 "$EXPORT_DIR"
@@ -1140,7 +1301,7 @@ print_user_info() {
   hy2_link="$(sed -n '2p' "${EXPORT_DIR}/${name}-links.raw")"
   sub_token="$(jq -r --arg n "$name" '.[] | select(.name == $n) | .sub_token' "$USERS_FILE")"
   link_host="$(format_link_host "$SERVER_IP")"
-  sub_url="http://${link_host}:${SUB_PORT}/sub/${sub_token}"
+  sub_url="$(format_sub_url "$link_host" "$SUB_PORT" "$sub_token")"
 
   echo ""
   if [[ "$ENABLE_SUB" == "1" ]]; then
@@ -1172,13 +1333,38 @@ print_user_info() {
   echo "  • sing-box JSON:  ${EXPORT_DIR}/${name}-singbox.json"
   echo ""
   echo -e "${YELLOW}提示：${NC}如果使用云厂商 VPS（AWS / GCP / Oracle / 阿里云等），请在云控制台安全组放行："
-  echo "  • TCP ${VLESS_PORT} (VLESS-Reality)"
-  echo "  • UDP ${HY2_PORT} (Hysteria2)"
+  if [[ "$VLESS_PORT" == "$HY2_PORT" ]]; then
+    echo "  • TCP + UDP ${VLESS_PORT} (VLESS-Reality 与 Hysteria2 共用同一端口)"
+  else
+    echo "  • TCP ${VLESS_PORT} (VLESS-Reality)"
+    echo "  • UDP ${HY2_PORT} (Hysteria2)"
+  fi
   if [[ "$ENABLE_SUB" == "1" ]]; then
     echo "  • TCP ${SUB_PORT} (多客户端订阅端口；导入完成后也可运行 vps-proxy sub off 关闭)"
   fi
   echo ""
-  echo "常用管理命令：vps-proxy show | add <名> | del <名> | reset-sub [名] | sub on/off | list | status | update | uninstall"
+  echo "常用管理命令：vps-proxy show | add <名> | del <名> | port | check | reset-sub [名] | sub on/off | status | uninstall"
+}
+
+check_local_listening_summary() {
+  load_meta
+  if is_port_in_use tcp "$VLESS_PORT"; then
+    log_ok "端口监听检查：TCP ${VLESS_PORT} (VLESS-Reality) 正常监听"
+  else
+    log_warn "端口监听检查：未检测到 TCP ${VLESS_PORT} 监听，请运行 vps-proxy check 排查"
+  fi
+  if is_port_in_use udp "$HY2_PORT"; then
+    log_ok "端口监听检查：UDP ${HY2_PORT} (Hysteria2) 正常监听"
+  else
+    log_warn "端口监听检查：未检测到 UDP ${HY2_PORT} 监听，请运行 vps-proxy check 排查"
+  fi
+  if [[ "$ENABLE_SUB" == "1" ]]; then
+    if is_port_in_use tcp "$SUB_PORT"; then
+      log_ok "端口监听检查：TCP ${SUB_PORT} (自适应订阅) 正常监听"
+    else
+      log_warn "端口监听检查：未检测到 TCP ${SUB_PORT} 监听，请运行 vps-proxy check 排查"
+    fi
+  fi
 }
 
 cmd_install() {
@@ -1201,12 +1387,14 @@ cmd_install() {
 
   detect_init_system >/dev/null
   validate_port "$DEFAULT_VLESS_PORT"
-  validate_port "$DEFAULT_HY2_PORT"
+  if [[ "$USER_SET_HY2_PORT" == "1" ]]; then
+    validate_port "$DEFAULT_HY2_PORT"
+  fi
   validate_username "$DEFAULT_USER"
 
   if [[ "$DEFAULT_ENABLE_SUB" == "1" ]]; then
     validate_port "$DEFAULT_SUB_PORT"
-    if [[ "$DEFAULT_SUB_PORT" == "$DEFAULT_VLESS_PORT" ]]; then
+    if [[ "$USER_SET_VLESS_PORT" == "1" && "$USER_SET_SUB_PORT" == "1" && "$DEFAULT_SUB_PORT" == "$DEFAULT_VLESS_PORT" ]]; then
       log_error "SUB_PORT (${DEFAULT_SUB_PORT}) 不能与 VLESS_PORT (${DEFAULT_VLESS_PORT}) 相同"
       exit 1
     fi
@@ -1219,10 +1407,20 @@ cmd_install() {
   mkdir -p "$INSTALL_DIR" "$EXPORT_DIR"
   chmod 700 "$INSTALL_DIR" "$EXPORT_DIR"
 
-  check_port_available tcp "$DEFAULT_VLESS_PORT"
-  check_port_available udp "$DEFAULT_HY2_PORT"
+  if (( force == 1 )); then
+    service_stop sing-box || true
+    service_stop vps-proxy-sub || true
+    sleep 0.5
+  fi
+
+  local resolved_vless_port hy2_preferred resolved_hy2_port resolved_sub_port
+  resolved_vless_port="$(pick_free_port tcp "$DEFAULT_VLESS_PORT" "$USER_SET_VLESS_PORT" "" 8443 2053 2083 2087 10443)"
+  hy2_preferred="${DEFAULT_HY2_PORT:-$resolved_vless_port}"
+  resolved_hy2_port="$(pick_free_port udp "$hy2_preferred" "$USER_SET_HY2_PORT" "" "$resolved_vless_port" 8443 9443 2053 10443)"
   if [[ "$DEFAULT_ENABLE_SUB" == "1" ]]; then
-    check_port_available tcp "$DEFAULT_SUB_PORT"
+    resolved_sub_port="$(pick_free_port tcp "$DEFAULT_SUB_PORT" "$USER_SET_SUB_PORT" "$resolved_vless_port" 2096 8080 8880 2086 2082 18080)"
+  else
+    resolved_sub_port="$DEFAULT_SUB_PORT"
   fi
 
   log_info "生成 Reality 密钥对与 Hysteria2 自签证书..."
@@ -1237,9 +1435,9 @@ cmd_install() {
 
   cat > "$META_FILE" <<EOF
 SERVER_IP='${server_ip}'
-VLESS_PORT='${DEFAULT_VLESS_PORT}'
-HY2_PORT='${DEFAULT_HY2_PORT}'
-SUB_PORT='${DEFAULT_SUB_PORT}'
+VLESS_PORT='${resolved_vless_port}'
+HY2_PORT='${resolved_hy2_port}'
+SUB_PORT='${resolved_sub_port}'
 ENABLE_SUB='${DEFAULT_ENABLE_SUB}'
 SNI='${DEFAULT_SNI}'
 HY2_SNI='${DEFAULT_HY2_SNI}'
@@ -1266,9 +1464,9 @@ EOF
   enable_bbr
 
   if [[ "$DEFAULT_ENABLE_SUB" == "1" ]]; then
-    open_firewall_ports "$DEFAULT_VLESS_PORT" "$DEFAULT_HY2_PORT" "$DEFAULT_SUB_PORT"
+    open_firewall_ports "$resolved_vless_port" "$resolved_hy2_port" "$resolved_sub_port"
   else
-    open_firewall_ports "$DEFAULT_VLESS_PORT" "$DEFAULT_HY2_PORT"
+    open_firewall_ports "$resolved_vless_port" "$resolved_hy2_port"
   fi
 
   write_singbox_service
@@ -1281,6 +1479,7 @@ EOF
     service_restart vps-proxy-sub
   fi
 
+  check_local_listening_summary
   log_ok "部署完成！已安装快捷管理命令：vps-proxy"
   print_user_info "$DEFAULT_USER"
 }
@@ -1392,17 +1591,30 @@ cmd_reset_sub() {
 cmd_sub() {
   require_root "$@"
   load_meta
-  local action="${1:-status}"
+  local action="${1:-status}" req_port="${2:-}"
   case "$action" in
     on)
-      if [[ "$SUB_PORT" == "0" || -z "$SUB_PORT" ]]; then
-        SUB_PORT="2096"
+      local target_port owner=""
+      if [[ -n "$req_port" ]]; then
+        validate_port "$req_port"
+        if [[ "$req_port" == "$VLESS_PORT" ]]; then
+          log_error "SUB_PORT (${req_port}) 不能与 VLESS_PORT (${VLESS_PORT}) 相同"
+          exit 1
+        fi
+        if { [[ "$ENABLE_SUB" != "1" ]] || [[ "$req_port" != "$SUB_PORT" ]] || ! service_is_active vps-proxy-sub; } && is_port_in_use tcp "$req_port"; then
+          owner="$(describe_port_owner tcp "$req_port")"
+          log_error "TCP 端口 ${req_port} 已被占用${owner:+ ($owner)}，请更换端口"
+          exit 1
+        fi
+        target_port="$req_port"
+      else
+        target_port="${SUB_PORT:-2096}"
+        [[ "$target_port" == "0" ]] && target_port="2096"
+        if [[ "$ENABLE_SUB" != "1" ]] || ! service_is_active vps-proxy-sub; then
+          target_port="$(pick_free_port tcp "$target_port" "" "$VLESS_PORT" 2096 8080 8880 2086 2082 18080)"
+        fi
       fi
-      validate_port "$SUB_PORT"
-      if [[ "$SUB_PORT" == "$VLESS_PORT" ]]; then
-        log_error "SUB_PORT (${SUB_PORT}) 不能与 VLESS_PORT (${VLESS_PORT}) 相同"
-        exit 1
-      fi
+      SUB_PORT="$target_port"
       save_meta_var "SUB_PORT" "$SUB_PORT"
       save_meta_var "ENABLE_SUB" "1"
       write_sub_server_script
@@ -1426,22 +1638,261 @@ cmd_sub() {
       fi
       ;;
     *)
-      log_error "未知参数：$action（用法：vps-proxy sub <on|off|status>）"
+      log_error "未知参数：$action（用法：vps-proxy sub <on [端口]|off|status>）"
       exit 1
       ;;
   esac
+}
+
+cmd_port() {
+  require_root "$@"
+  load_meta
+
+  if [[ $# -eq 0 ]]; then
+    echo "当前端口配置："
+    echo "  • VLESS-Reality (TCP): ${VLESS_PORT} ($(is_port_in_use tcp "$VLESS_PORT" && echo "监听中" || echo "未监听"))"
+    echo "  • Hysteria2 (UDP):     ${HY2_PORT} ($(is_port_in_use udp "$HY2_PORT" && echo "监听中" || echo "未监听"))"
+    if [[ "$ENABLE_SUB" == "1" ]]; then
+      echo "  • 自适应订阅 (TCP):    ${SUB_PORT} ($(is_port_in_use tcp "$SUB_PORT" && echo "监听中" || echo "未监听"))"
+    else
+      echo "  • 自适应订阅 (TCP):    ${SUB_PORT} (已关闭)"
+    fi
+    echo ""
+    echo "修改端口用法："
+    echo "  vps-proxy port proxy <端口>   # 同时修改 VLESS + Hysteria2 共用端口"
+    echo "  vps-proxy port vless <端口>   # 仅修改 VLESS-Reality TCP 端口"
+    echo "  vps-proxy port hy2 <端口>     # 仅修改 Hysteria2 UDP 端口"
+    echo "  vps-proxy port sub <端口>     # 修改订阅 HTTP 服务 TCP 端口"
+    return 0
+  fi
+
+  local target="${1:-}" new_port="${2:-}" owner=""
+  if [[ -z "$new_port" ]]; then
+    log_error "请指定目标端口，用法：vps-proxy port <vless|hy2|proxy|sub> <端口号>"
+    exit 1
+  fi
+  validate_port "$new_port"
+
+  case "$target" in
+    vless)
+      if [[ "$ENABLE_SUB" == "1" && "$new_port" == "$SUB_PORT" ]]; then
+        log_error "VLESS 端口不能与订阅端口 (${SUB_PORT}) 相同"
+        exit 1
+      fi
+      if [[ "$new_port" != "$VLESS_PORT" ]] && is_port_in_use tcp "$new_port"; then
+        owner="$(describe_port_owner tcp "$new_port")"
+        log_error "TCP 端口 ${new_port} 已被占用${owner:+ ($owner)}，请更换端口"
+        exit 1
+      fi
+      save_meta_var "VLESS_PORT" "$new_port"
+      ;;
+    hy2)
+      if [[ "$new_port" != "$HY2_PORT" ]] && is_port_in_use udp "$new_port"; then
+        owner="$(describe_port_owner udp "$new_port")"
+        log_error "UDP 端口 ${new_port} 已被占用${owner:+ ($owner)}，请更换端口"
+        exit 1
+      fi
+      save_meta_var "HY2_PORT" "$new_port"
+      ;;
+    proxy)
+      if [[ "$ENABLE_SUB" == "1" && "$new_port" == "$SUB_PORT" ]]; then
+        log_error "代理端口不能与订阅端口 (${SUB_PORT}) 相同"
+        exit 1
+      fi
+      if [[ "$new_port" != "$VLESS_PORT" ]] && is_port_in_use tcp "$new_port"; then
+        owner="$(describe_port_owner tcp "$new_port")"
+        log_error "TCP 端口 ${new_port} 已被占用${owner:+ ($owner)}，请更换端口"
+        exit 1
+      fi
+      if [[ "$new_port" != "$HY2_PORT" ]] && is_port_in_use udp "$new_port"; then
+        owner="$(describe_port_owner udp "$new_port")"
+        log_error "UDP 端口 ${new_port} 已被占用${owner:+ ($owner)}，请更换端口"
+        exit 1
+      fi
+      save_meta_var "VLESS_PORT" "$new_port"
+      save_meta_var "HY2_PORT" "$new_port"
+      ;;
+    sub)
+      if [[ "$new_port" == "$VLESS_PORT" ]]; then
+        log_error "订阅端口不能与 VLESS 端口 (${VLESS_PORT}) 相同"
+        exit 1
+      fi
+      if { [[ "$ENABLE_SUB" != "1" ]] || [[ "$new_port" != "$SUB_PORT" ]] || ! service_is_active vps-proxy-sub; } && is_port_in_use tcp "$new_port"; then
+        owner="$(describe_port_owner tcp "$new_port")"
+        log_error "TCP 端口 ${new_port} 已被占用${owner:+ ($owner)}，请更换端口"
+        exit 1
+      fi
+      save_meta_var "SUB_PORT" "$new_port"
+      ;;
+    *)
+      log_error "未知目标 '${target}'，支持：vless | hy2 | proxy | sub"
+      exit 1
+      ;;
+  esac
+
+  load_meta
+  if [[ "$ENABLE_SUB" == "1" ]]; then
+    open_firewall_ports "$VLESS_PORT" "$HY2_PORT" "$SUB_PORT"
+  else
+    open_firewall_ports "$VLESS_PORT" "$HY2_PORT"
+  fi
+
+  if [[ "$target" == "sub" ]]; then
+    export_all_users
+    if [[ "$ENABLE_SUB" == "1" ]]; then
+      write_sub_service
+      service_restart vps-proxy-sub
+      local first_user first_tok link_host new_sub_url
+      first_user="$(jq -r '.[0].name // empty' "$USERS_FILE")"
+      first_tok="$(jq -r '.[0].sub_token // empty' "$USERS_FILE")"
+      link_host="$(format_link_host "$SERVER_IP")"
+      new_sub_url="$(format_sub_url "$link_host" "$SUB_PORT" "$first_tok")"
+      log_ok "已将订阅服务端口切换为 TCP ${SUB_PORT}"
+      if [[ -n "$first_user" ]]; then
+        echo "新订阅链接（${first_user}）：${new_sub_url}"
+      fi
+    else
+      log_ok "已保存订阅端口配置为 TCP ${SUB_PORT}（当前订阅服务处于关闭状态，可用 vps-proxy sub on 开启）"
+    fi
+  else
+    render_server_config
+    service_restart sing-box
+    export_all_users
+    log_ok "代理端口已更新（VLESS TCP ${VLESS_PORT} / HY2 UDP ${HY2_PORT}）并重启生效"
+    if [[ "$ENABLE_SUB" == "1" ]]; then
+      echo "提示：已导入订阅链接的客户端只需刷新订阅即可自动同步新端口。"
+    else
+      echo "提示：请运行 vps-proxy show 查看更新后的节点链接与配置文件。"
+    fi
+  fi
+}
+
+cmd_check() {
+  require_root "$@"
+  load_meta
+  ensure_user_tokens
+
+  local has_issue=0
+  echo "==================== 端口与连通性自检 ===================="
+  echo "服务器 IP: ${SERVER_IP}"
+  echo ""
+  echo "[1] 代理核心与监听端口："
+  if service_is_active sing-box; then
+    log_ok "sing-box 服务运行中"
+  else
+    log_error "sing-box 服务未运行"
+    has_issue=1
+  fi
+
+  if is_port_in_use tcp "$VLESS_PORT"; then
+    log_ok "TCP ${VLESS_PORT} (VLESS-Reality) 正在监听"
+  else
+    log_error "TCP ${VLESS_PORT} (VLESS-Reality) 未在监听"
+    has_issue=1
+  fi
+
+  if is_port_in_use udp "$HY2_PORT"; then
+    log_ok "UDP ${HY2_PORT} (Hysteria2) 正在监听"
+  else
+    log_error "UDP ${HY2_PORT} (Hysteria2) 未在监听"
+    has_issue=1
+  fi
+
+  echo ""
+  echo "[2] 自适应订阅服务："
+  if [[ "$ENABLE_SUB" == "1" ]]; then
+    if service_is_active vps-proxy-sub; then
+      log_ok "vps-proxy-sub 服务运行中"
+    else
+      log_error "vps-proxy-sub 服务未运行"
+      has_issue=1
+    fi
+
+    if is_port_in_use tcp "$SUB_PORT"; then
+      log_ok "TCP ${SUB_PORT} (订阅端口) 正在监听"
+    else
+      log_error "TCP ${SUB_PORT} (订阅端口) 未在监听"
+      has_issue=1
+    fi
+
+    local first_tok http_code="000"
+    first_tok="$(jq -r '.[0].sub_token // empty' "$USERS_FILE")"
+    if [[ -n "$first_tok" ]]; then
+      http_code="$(curl -fsS -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${SUB_PORT}/sub/${first_tok}" 2>/dev/null || true)"
+      if [[ "$http_code" != "200" ]]; then
+        http_code="$(curl -6 -g -fsS -o /dev/null -w '%{http_code}' --max-time 3 "http://[::1]:${SUB_PORT}/sub/${first_tok}" 2>/dev/null || true)"
+      fi
+      if [[ "$http_code" == "200" ]]; then
+        log_ok "本机回环访问订阅接口正常 (HTTP 200)"
+      else
+        log_error "本机回环访问订阅接口失败 (HTTP ${http_code:-000})"
+        has_issue=1
+      fi
+    fi
+  else
+    echo "  • 订阅服务当前已关闭（如需开启请执行 vps-proxy sub on）"
+  fi
+
+  echo ""
+  echo "[3] 本机防火墙状态："
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    echo "  • 检测到 UFW 已启用："
+    ufw status | grep -E "${VLESS_PORT}|${HY2_PORT}|${SUB_PORT}" || echo "    (未在 UFW 中找到对应端口，可重跑 vps-proxy port 或手动 ufw allow)"
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    echo "  • 检测到 firewalld 已启用，当前已放行端口："
+    echo "    $(firewall-cmd --list-ports 2>/dev/null || true)"
+  elif command -v iptables >/dev/null 2>&1 && iptables -S INPUT 2>/dev/null | grep -Eq '^-P INPUT (DROP|REJECT)|-j (DROP|REJECT)'; then
+    echo "  • 检测到 iptables 存在拦截策略（如 Oracle Cloud），已配置规则："
+    iptables -S INPUT | grep -E "dport (${VLESS_PORT}|${HY2_PORT}|${SUB_PORT})\b" || echo "    (未检测到对应 ACCEPT 规则，建议重新执行开放规则)"
+  elif command -v nft >/dev/null 2>&1 && nft list ruleset 2>/dev/null | grep -Eq '\b(drop|reject)\b'; then
+    echo "  • 检测到 nftables 存在拦截规则，请确认外网流量未被拦截"
+  else
+    echo "  • 未检测到本机防火墙拦截策略"
+  fi
+
+  echo ""
+  echo "[4] 云厂商安全组放行核对（脚本无法代操作云控制台）："
+  if [[ "$VLESS_PORT" == "$HY2_PORT" ]]; then
+    echo "  • TCP + UDP ${VLESS_PORT} (VLESS-Reality & Hysteria2)"
+  else
+    echo "  • TCP ${VLESS_PORT} (VLESS-Reality)"
+    echo "  • UDP ${HY2_PORT} (Hysteria2)"
+  fi
+  if [[ "$ENABLE_SUB" == "1" ]]; then
+    echo "  • TCP ${SUB_PORT} (订阅端口)"
+  fi
+
+  echo ""
+  echo "[5] 在本地电脑 / 朋友手机上测试外网连通性："
+  local link_host
+  link_host="$(format_link_host "$SERVER_IP")"
+  if [[ "$ENABLE_SUB" == "1" ]]; then
+    local first_tok_ext sub_url_ext
+    first_tok_ext="$(jq -r '.[0].sub_token // empty' "$USERS_FILE")"
+    sub_url_ext="$(format_sub_url "$link_host" "$SUB_PORT" "$first_tok_ext")"
+    echo "  curl -I --max-time 5 ${sub_url_ext}"
+  fi
+  echo "  nc -zv -w 5 ${SERVER_IP} ${VLESS_PORT}"
+  echo "==========================================================="
+
+  return "$has_issue"
 }
 
 cmd_list() {
   require_root "$@"
   load_meta
   ensure_user_tokens
-  local link_host
+  local link_host sub_base
   link_host="$(format_link_host "$SERVER_IP")"
+  if [[ "$SUB_PORT" == "80" ]]; then
+    sub_base="http://${link_host}/sub"
+  else
+    sub_base="http://${link_host}:${SUB_PORT}/sub"
+  fi
   echo "当前用户列表："
   if [[ "$ENABLE_SUB" == "1" ]]; then
-    jq -r --arg host "$link_host" --arg port "$SUB_PORT" \
-      '.[] | "  - \(.name)\n    UUID: \(.uuid)\n    订阅: http://\($host):\($port)/sub/\(.sub_token)"' \
+    jq -r --arg base "$sub_base" \
+      '.[] | "  - \(.name)\n    UUID: \(.uuid)\n    订阅: \($base)/\(.sub_token)"' \
       "$USERS_FILE"
   else
     jq -r '.[] | "  - \(.name) (UUID: \(.uuid))"' "$USERS_FILE"
@@ -1525,19 +1976,21 @@ print_usage() {
 vps-proxy — 一键部署与管理 VLESS-Reality + Hysteria2 双协议代理（支持多系统与多客户端订阅）
 
 用法:
-  vps-proxy install [--force]   安装并初始化双协议节点及订阅服务（默认命令）
-  vps-proxy show [用户名]       查看自适应订阅链接、二维码及导出文件路径
-  vps-proxy add <用户名>        新增独立用户（独立 UUID / HY2 密码 / 订阅链接）
-  vps-proxy del <用户名>        删除指定用户并立即生效
-  vps-proxy reset-sub [用户名]  重置指定用户的订阅 Token（旧订阅链接立即失效）
-  vps-proxy sub <on|off|status> 开启、关闭或查看 HTTP 订阅服务状态
-  vps-proxy list                列出所有用户及订阅链接
-  vps-proxy status              查看系统环境、服务状态与端口信息
-  vps-proxy update              更新 sing-box 核心并刷新导出配置
-  vps-proxy uninstall           彻底卸载并清理所有文件
+  vps-proxy install [--force]        安装并初始化双协议节点及订阅服务（默认命令）
+  vps-proxy show [用户名]            查看自适应订阅链接、二维码及导出文件路径
+  vps-proxy add <用户名>             新增独立用户（独立 UUID / HY2 密码 / 订阅链接）
+  vps-proxy del <用户名>             删除指定用户并立即生效
+  vps-proxy port [vless|hy2|proxy|sub <端口>] 查看或热切换服务端口
+  vps-proxy check                    自检服务状态、端口监听、订阅回环与防火墙规则
+  vps-proxy reset-sub [用户名]       重置指定用户的订阅 Token（旧订阅链接立即失效）
+  vps-proxy sub <on [端口]|off|status> 开启、关闭或查看 HTTP 订阅服务状态
+  vps-proxy list                     列出所有用户及订阅链接
+  vps-proxy status                   查看系统环境、服务状态与端口信息
+  vps-proxy update                   更新 sing-box 核心并刷新导出配置
+  vps-proxy uninstall                彻底卸载并清理所有文件
 
 自定义环境变量（安装时可选）:
-  VLESS_PORT=443 HY2_PORT=8443 SUB_PORT=2096 ENABLE_SUB=1 SNI=www.microsoft.com NODE_PREFIX=MyVPS
+  VLESS_PORT=443 HY2_PORT=443 SUB_PORT=2096 ENABLE_SUB=1 SNI=www.microsoft.com NODE_PREFIX=MyVPS
 EOF
 }
 
@@ -1548,6 +2001,8 @@ main() {
     install)    cmd_install "$@" ;;
     add)        cmd_add "$@" ;;
     del|rm)     cmd_del "$@" ;;
+    port|ports) cmd_port "$@" ;;
+    check)      cmd_check "$@" ;;
     reset-sub)  cmd_reset_sub "$@" ;;
     sub)        cmd_sub "$@" ;;
     list|ls)    cmd_list "$@" ;;
